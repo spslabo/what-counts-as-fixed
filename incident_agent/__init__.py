@@ -9,6 +9,9 @@ from .config import SafeError, Target
 __version__ = '0.1.0'
 
 _EXPORTS = {
+    'reset': 'environment',
+    'restore': 'environment',
+    'restore_orders_writes': 'remediation',
     'AgentResult': 'agent',
     'run_agent': 'agent',
     'run_agent_sync': 'agent',

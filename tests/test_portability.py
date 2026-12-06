@@ -93,7 +93,7 @@ class PrivateConfigurationTests(unittest.TestCase):
 class SharedConfigurationTests(unittest.TestCase):
     def test_public_docs_and_setup_have_no_live_connection_literals(self):
         import re
-        paths = [ROOT / 'README.md', ROOT / 'scripts/grot_agent.py']
+        paths = [ROOT / 'README.md', ROOT / 'SHOP.md', ROOT / 'scripts/grot_agent.py']
         paths += list((ROOT / 'docs').glob('*.md')) + list((ROOT / 'evals').glob('*.yaml'))
         patterns = [
             r'arn:aws[^\s\"\']*:\d{12}:',

@@ -20,7 +20,7 @@ def _now() -> str:
 @contextlib.contextmanager
 def _lock(target: Target):
     STATE_DIR.mkdir(parents=True, exist_ok=True)
-    path = STATE_DIR / f'{target.context}-{target.namespace}.lock'
+    path = STATE_DIR / f'{target.context or "current"}-{target.namespace}.lock'
     try:
         fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     except FileExistsError:

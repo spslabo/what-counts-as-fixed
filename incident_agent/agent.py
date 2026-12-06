@@ -88,12 +88,12 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def system_prompt(target: Target) -> str:
+def system_prompt(target: Target, grafana_url: str) -> str:
     return (
         'You are the on-call responder for Grot Emporium, a demo online shop '
         '(UI -> checkout -> orders -> PostgreSQL).\n'
         'Facts for querying telemetry:\n'
-        '- Grafana Cloud stack: spslab (https://spslab.grafana.net). Use the grafana tools for its '
+        f'- Grafana stack: {grafana_url}. Use the grafana tools for its '
         'metrics (Prometheus), logs (Loki) and traces (Tempo).\n'
         f'- Labels: cluster="{target.cluster_label}", namespace="{target.namespace}", '
         'service_namespace="grot-emporium".\n'
@@ -177,7 +177,7 @@ def build_options(target: Target, *, model: str, max_turns: int, api_key: str, c
                   remediation_tool) -> ClaudeAgentOptions:
     return ClaudeAgentOptions(
         model=model,
-        system_prompt=system_prompt(target),
+        system_prompt=system_prompt(target, grafana_mcp.grafana_credentials()['GRAFANA_URL']),
         tools=[],
         allowed_tools=allowed_tools(),
         disallowed_tools=list(FORBIDDEN_TOOLS),

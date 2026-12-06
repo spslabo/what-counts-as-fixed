@@ -1,6 +1,6 @@
 # Deployment reference
 
-[Quick start](../README.md) · [Load testing](../docs/demo-traffic.md) · [AI chat](../docs/optional-ai-chat.md)
+[Quick start](../SHOP.md) · [Load testing](../docs/demo-traffic.md) · [AI chat](../docs/optional-ai-chat.md)
 
 ## Connection settings
 
@@ -49,7 +49,7 @@ Requires Python 3, Docker Compose 2.30+ and approximately 8 GiB available memory
 
 ## Kubernetes quick
 
-Set `CONTEXT`, `IMAGE_PREFIX` and `VERSION` using the [quick start](../README.md#kubernetes-quick--including-k3s).
+Set `CONTEXT`, `IMAGE_PREFIX` and `VERSION` using the [quick start](../SHOP.md#kubernetes-quick--including-k3s).
 
 ```sh
 ./grot k8s my-demo --mode quick --context "$CONTEXT" \

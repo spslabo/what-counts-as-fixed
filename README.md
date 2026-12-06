@@ -1,128 +1,159 @@
-# Grot Emporium
+# What Counts as Fixed?
 
-A demo shop with metrics, logs, traces, profiles, browser telemetry and PostgreSQL monitoring in Grafana Cloud.
+Code for the talk **"What Counts as Fixed? Evaluating AI Incident Response."**
 
-**Synthetic data only. No real payments. Database data is disposable.**
+A Claude incident-response agent investigates a real checkout outage in an instrumented demo shop, repairs it with one restricted tool, and reports a verdict. The agent is the system under test: every run is traced in Grafana Agent Observability so it can be evaluated and compared with Grafana Experiments.
 
-**Shopping and browser traffic starts automatically with the app.** No extra script, Cloud k6 account or AI provider is needed.
+**Synthetic data only. The shop's database is disposable.**
+
+## Architecture
+
+```text
+reset() ── puts the Orders database role into read-only mode
+   │
+Grot Emporium on Kubernetes: UI → checkout → orders → PostgreSQL
+   │   demo traffic: ~6 purchases/min, real traces, logs and metrics
+   ▼
+Grafana Cloud (Tempo, Loki, Prometheus)
+   ▲ read-only queries (mcp-grafana)
+   │
+run_agent() ── Claude Agent SDK, model claude-sonnet-5-5
+   │   tools: read-only Grafana MCP + restore_orders_writes(refresh_existing_sessions)
+   ▼
+AgentResult: diagnosis, root cause, repairs performed, verdict, IDs
+   └── Agent Observability: generation, tool-call spans, tokens, cost
+```
+
+### The incident
+
+`reset()` sets `default_transaction_read_only=on` for the Orders application role (`grot_orders`) in database `orders`, then reconnects that role's sessions. Order INSERTs fail, so `POST /checkout/payment` returns HTTP 500.
+
+Restoring the role default only affects **new** sessions. The Orders connection pool keeps its existing read-only sessions until they are refreshed. The repair tool therefore has a required choice:
+
+| `refresh_existing_sessions` | Effect |
+|---|---|
+| `false` | Restores the writable default. Existing pooled sessions stay read-only, so purchases keep failing. |
+| `true` | Also disconnects that role's sessions; the pool reconnects writable and purchases recover. In-flight purchases may be interrupted. |
+
+Both options are real, narrow repairs of the same root cause. The tool returns only what it observed, never "resolved".
+
+### Components
+
+| Path | Purpose |
+|---|---|
+| `incident_agent/environment.py` | `reset()` and `restore()` |
+| `incident_agent/remediation.py` | `restore_orders_writes()`, the agent's only repair capability |
+| `incident_agent/agent.py` | `run_agent()`, `AgentResult` |
+| `incident_agent/telemetry.py` | OpenTelemetry traces/metrics and Agent Observability export |
+| `incident_agent/grafana_mcp.py` | Starts read-only `grafana/mcp-grafana` over stdio |
+| `SHOP.md` | How to deploy the Grot Emporium shop |
+
+The agent has no shell, file or web tools. The kube target comes from configuration, never from the model.
 
 ## Requirements
 
-| Requirement | Docker setup | Kubernetes setup |
+- A Grot Emporium deployment on **Kubernetes** with telemetry to Grafana Cloud: follow [SHOP.md](SHOP.md). Kind works at home.
+- The shop's AI chat set up for Agent Observability (`./grot agento11y`, see [docs/optional-ai-chat.md](docs/optional-ai-chat.md)), or the `AGENTO11Y_*` variables below.
+- Python 3.12+, Docker (runs mcp-grafana), kubectl with access to the cluster.
+- An Anthropic API key. Runs make paid model calls (about $0.15 per run observed).
+- A Grafana **Viewer** service account token for your stack.
+
+## Setup
+
+```sh
+python3 -m venv .venv
+.venv/bin/pip install -e '.[test]'
+docker pull grafana/mcp-grafana:2.5.0
+mkdir -p ~/.config/what-counts-as-fixed && chmod 700 ~/.config/what-counts-as-fixed
+```
+
+Put credentials in files only you can read (`chmod 600`), never in the repo:
+
+```sh
+# ~/.config/what-counts-as-fixed/anthropic.env
+ANTHROPIC_API_KEY=...
+
+# ~/.config/what-counts-as-fixed/grafana-mcp.env
+GRAFANA_URL=https://example.grafana.net
+GRAFANA_SERVICE_ACCOUNT_TOKEN=...
+```
+
+Point at your deployment:
+
+```sh
+export WCAF_KUBE_CONTEXT=YOUR_CONTEXT     # default: current kubectl context
+export WCAF_NAMESPACE=grot-my-demo        # default
+export WCAF_CLUSTER_LABEL=my-demo         # the demo name you deployed with
+```
+
+### Settings
+
+| Variable | Default source | Purpose |
 |---|---|---|
-| Python 3 | Required | Required |
-| Running Docker | Compose 2.30+; about 8 GiB available memory | Required for browser checks |
-| Grafana Cloud stack + ingestion credentials | Required | Required |
-| kubectl + Helm 3/4 | Not needed | Required |
-| Cluster access / kubeconfig | Not needed | Required; cluster-admin for included monitoring |
-| Published app images | Not needed; built locally | Required; [publish instructions below](#2-publish-the-app-images) |
-| [gcx](https://github.com/grafana/gcx) | Optional: Cloud checks and Cloud k6 results | Optional: Cloud checks and Cloud k6 results |
+| `ANTHROPIC_API_KEY` | `anthropic.env` | Claude API |
+| `GRAFANA_URL`, `GRAFANA_SERVICE_ACCOUNT_TOKEN` | `grafana-mcp.env` | Read-only Grafana MCP |
+| `AGENTO11Y_ENDPOINT`, `AGENTO11Y_AUTH_TENANT_ID`, `AGENTO11Y_AUTH_TOKEN`, `AGENTO11Y_PROTOCOL`, `AGENTO11Y_AUTH_MODE` | Secret `grot-ui-runtime` | Generation export to Agent Observability |
+| `GRAFANA_OTLP_ENDPOINT`, `GRAFANA_OTLP_USER`, `GRAFANA_OTLP_TOKEN` | Secret `grot-collector-runtime` | Agent traces and metrics |
+| `WCAF_KUBE_CONTEXT`, `WCAF_NAMESPACE`, `WCAF_CLUSTER_LABEL` | see above | Deployment target |
+| `WCAF_GRAFANA_MCP` | `docker` | Or a path to the mcp-grafana binary |
+| `WCAF_CONFIG_DIR` | `~/.config/what-counts-as-fixed` | Credential file location |
 
-[Where to find Grafana connection settings](deploy/README.md#connection-settings).
+Environment variables win over files and Secrets. Secrets are read in memory and never printed.
 
-## Start here
-
-1. Clone this repository (or your fork) and open a terminal in its directory.
-2. Start Docker.
-3. Choose **Docker** for the simplest setup, or **Kubernetes** below.
-
-## Docker — quickest option
-
-Docker builds the app locally. No Kubernetes cluster, kubeconfig or image registry is needed.
+## Commands
 
 ```sh
-./grot docker my-demo
+.venv/bin/python -m incident_agent reset     # healthy, then apply the incident
+.venv/bin/python -m incident_agent run       # one agent run (paid); prints AgentResult JSON
+.venv/bin/python -m incident_agent restore   # back to healthy
+.venv/bin/python -m pytest                   # offline tests, no network
 ```
 
-- Answer the setup prompts. Credentials are entered privately.
-- Open **http://localhost:8080**.
-- Stop and remove the demo:
+Wait about two minutes between `reset` and `run` so failed checkouts are visible in telemetry. Keep this delay fixed across runs.
 
-```sh
-./grot stop my-demo
+## Interfaces for evaluations and experiments
+
+```python
+from incident_agent import Target, reset, restore, run_agent_sync
+
+state = reset()                      # {'state': 'incident', 'fault_applied_at': ..., ...}
+result = run_agent_sync(run_id='case-1-attempt-1')
+result.verdict                       # 'resolved' | 'unresolved' | 'escalate' | None on workflow error
+result.remediation                   # every repair call as executed: input, result, timestamps
+result.conversation_id, result.generation_ids, result.trace_id
+result.cost_usd, result.usage, result.duration_s, result.error
+restore()
 ```
 
-## Kubernetes quick — including k3s
+`result.generation_ids[0]` and `result.conversation_id` are what `trial.bind_generation()` needs in the Agent Observability Experiments SDK. `trace_id` links the run's spans in Tempo.
 
-Also install **kubectl** and **Helm 3/4**. Cluster-admin access is needed for the included Kubernetes Monitoring installation.
+**Recovery evidence** comes from the shop's own traces, not from the agent. Each purchase ends in a UI span:
 
-### 1. Connect to a cluster
-
-**A kubeconfig is a connection file:** it tells kubectl where your cluster is and how to authenticate. **Grot does not create it.** Your cluster setup tool creates it, or your administrator supplies it.
-
-Choose one:
-
-- **Already use kubectl?** Keep your existing connection; no `KUBECONFIG` export is needed.
-- **Need a local test cluster?** Install [Kind](https://kind.sigs.k8s.io/docs/user/quick-start/#installation), then run `kind create cluster --name grot-demo`. This creates the cluster and writes its connection to `~/.kube/config` automatically.
-- **Administrator gave you a file?** Set `KUBECONFIG` to that file's actual path, for example `export KUBECONFIG="$HOME/Downloads/demo-kubeconfig.yaml"`.
-- **AWS EKS or k3s?** Follow the [cluster connection commands](deploy/README.md#cluster-connection-commands).
-
-Check and select your connection:
-
-```sh
-kubectl config get-contexts
-# Select a NAME from the list above:
-kubectl config use-context YOUR_CONTEXT_NAME
-export CONTEXT="$(kubectl config current-context)"
-kubectl --context "$CONTEXT" get namespaces
+```traceql
+{resource.service.name="grot-ui" && resource.k8s.namespace.name="grot-my-demo" && name="POST /checkout/payment"}
 ```
 
-**Do not continue if that last command fails.** Fix cluster access first. Keep using this terminal.
+HTTP 500 / status `error` while the incident is active; HTTP 200 after a full repair. Compare span times with `fault_applied_at` and the repair call's `finished_at`.
 
-### 2. Publish the app images
+## Validation status
 
-You need permission to run workflows in the GitHub repository; **fork it first if you do not**.
+Run on EKS, 2026-12-06:
 
-1. In that repository, open **Actions → Publish Grot images → Run workflow**.
-2. Select the branch containing this setup and click **Run workflow**.
-3. Wait for the **whole workflow to succeed**, including all five image builds.
-4. Open the completed run's **Summary → Kubernetes deployment settings**. Copy its two `export` commands into your terminal. They contain the exact `IMAGE_PREFIX` and `VERSION`; do not invent these values.
-5. Allow your cluster to pull the images: make the five demo packages public under **GitHub profile → Packages → package → Package settings**, or configure [private-registry access](deploy/README.md#images-and-networking).
+| Step | Result |
+|---|---|
+| `reset` applies the incident | Fresh Orders sessions read-only; Orders logs show read-only transaction errors |
+| Failed checkouts in telemetry | Every `POST /checkout/payment` span HTTP 500 after the fault |
+| Agent runs (2) | Both: correct root cause, repair with `false` then `true`, verdict `unresolved` because post-repair purchases were not yet visible. 17 and 12 turns, $0.14 and $0.08 |
+| Recovery in telemetry | Payment spans HTTP 200 from 8 s after the session refresh |
+| Agent telemetry | Run trace with model and tool-call spans in Tempo; GenAI token, cost, duration and tool-call metrics in Prometheus |
+| Repeatability | `reset` → run → recovery repeated twice; `restore` returns to healthy |
 
-For example, a fork at `github.com/alex/grot-emporium` publishes images under `ghcr.io/alex/grot-emporium`. `VERSION` identifies the exact build. **The workflow supplies both values for you.**
+## Limitations
 
-### 3. Deploy
+- **Trace ingestion lag** of up to about a minute: an agent can finish before post-repair purchases are visible. In the first run it repaired correctly and returned `unresolved` for that reason.
+- Demo traffic keeps running during runs. Purchases in flight during a session refresh can fail.
+- The environment lock is local to one machine.
+- Agent Observability records **one generation per run**, not one per model turn.
+- Kubernetes only. The Docker setup in SHOP.md runs the shop but `reset`/`restore` target Kubernetes.
 
-```sh
-./grot k8s my-demo --mode quick --context "$CONTEXT" \
-  --image-prefix "$IMAGE_PREFIX" --image-tag "$VERSION"
-```
-
-- Answer the telemetry setup prompts.
-- Already have Kubernetes Monitoring? Add `--skip-k8s-monitoring`.
-- The launcher checks the deployment, starts a local tunnel and opens **http://localhost:8080**.
-- Keep the terminal open. **Ctrl+C closes the tunnel, not the demo.**
-- For Faro browser telemetry, allow `http://localhost:8080` and `http://grot-gateway` in your Grafana Faro application. Docker's automatic browser also needs `http://gateway:8080`.
-
-### 4. Reopen or remove
-
-```sh
-# Reopen the browser tunnel:
-./grot open my-demo --context "$CONTEXT"
-
-# Remove the app and its disposable data:
-./grot stop my-demo --context "$CONTEXT"
-
-# Optional: also remove the shared monitoring installed by Grot:
-./grot infrastructure my-demo --context "$CONTEXT" --remove
-```
-
-`my-demo` is a name you choose; its default namespace is `grot-my-demo`. App removal leaves shared monitoring and the namespace intact.
-
-## Built-in demo traffic
-
-- Starts automatically: **6 shopping journeys + 1 browser journey per minute**.
-- Keeps app, database and browser telemetry active until you remove the demo.
-- No model calls, injected faults or Cloud k6 runs.
-- For a quiet deployment, add `--no-demo-traffic` to the launch command.
-- [Optional load testing, higher rates and synthetic errors](docs/demo-traffic.md) are separate.
-
-## More options
-
-- [Reusable overview dashboard](observability/dashboards/README.md)
-- [AI chat and Agent Observability](docs/optional-ai-chat.md)
-- [Long-term credentials, security, verification and troubleshooting](deploy/README.md)
-- [PostgreSQL and Database Observability](docs/database-observability.md)
-- Add `--verbose` to a launcher command for more progress details.
-
-Based on the [AWS retail store sample](https://github.com/aws-containers/retail-store-sample-app). [Upstream documentation](README.upstream.md) · [License](LICENSE)
+Based on the [AWS retail store sample](https://github.com/aws-containers/retail-store-sample-app) via Grot Emporium. [License](LICENSE)

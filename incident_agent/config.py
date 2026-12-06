@@ -17,15 +17,16 @@ class SafeError(RuntimeError):
 
 @dataclass(frozen=True)
 class Target:
-    context: str = field(default_factory=lambda: os.environ.get('WCAF_KUBE_CONTEXT', 'grot-aws-test'))
-    namespace: str = field(default_factory=lambda: os.environ.get('WCAF_NAMESPACE', 'grot-aws-quick'))
-    cluster_label: str = field(default_factory=lambda: os.environ.get('WCAF_CLUSTER_LABEL', 'aws-quick'))
+    context: str = field(default_factory=lambda: os.environ.get('WCAF_KUBE_CONTEXT', ''))
+    namespace: str = field(default_factory=lambda: os.environ.get('WCAF_NAMESPACE', 'grot-my-demo'))
+    cluster_label: str = field(default_factory=lambda: os.environ.get('WCAF_CLUSTER_LABEL', 'my-demo'))
     postgres_deployment: str = 'grot-postgres'
     database: str = 'orders'
     app_role: str = 'grot_orders'
 
     def kubectl(self, *args: str) -> list[str]:
-        return ['kubectl', '--context', self.context, '-n', self.namespace, '--request-timeout=15s', *args]
+        context = ['--context', self.context] if self.context else []
+        return ['kubectl', *context, '-n', self.namespace, '--request-timeout=15s', *args]
 
 
 def run(args: list[str], data: str | None = None, timeout: int = 45) -> str:
