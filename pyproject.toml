@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "incident_agent"
+version = "0.1.0"
+description = "Claude incident-response agent evaluated in the talk What Counts as Fixed?"
+requires-python = ">=3.12"
+dependencies = [
+  "claude-agent-sdk>=0.2.190,<0.3",
+  "agento11y>=0.23,<0.24",
+  "agento11y-claude-agent-sdk>=0.23,<0.24",
+  "opentelemetry-sdk>=1.46,<2",
+  "opentelemetry-exporter-otlp-proto-http>=1.46,<2",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=9"]
+
+[tool.setuptools.packages.find]
+include = ["incident_agent*"]
+
+[tool.pytest.ini_options]
+testpaths = ["incident_agent/tests"]
