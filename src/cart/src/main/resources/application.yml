@@ -1,0 +1,26 @@
+management:
+  endpoints:
+    web:
+      exposure:
+        include: info,health,metrics,prometheus
+
+server:
+  port: ${port:8080}
+
+retail:
+  cart:
+    persistence:
+      provider: "in-memory"
+      dynamodb:
+        endpoint:
+        create-table: false
+        table-name: Items
+
+# Bounded histogram buckets for Prometheus latency/SLO queries.
+management.metrics.distribution.slo.http.server.requests: 5ms,10ms,25ms,50ms,100ms,250ms,500ms,1s,2s,5s,10s
+
+otel.sdk.disabled: ${OTEL_SDK_DISABLED:true}
+logging:
+  structured:
+    format:
+      console: logstash
