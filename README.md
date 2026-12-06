@@ -145,7 +145,7 @@ Run on EKS, 2026-12-06:
 | Failed checkouts in telemetry | Every `POST /checkout/payment` span HTTP 500 after the fault |
 | Agent runs (2) | Both: correct root cause, repair with `false` then `true`, verdict `unresolved` because post-repair purchases were not yet visible. 17 and 12 turns, $0.14 and $0.08 |
 | Recovery in telemetry | Payment spans HTTP 200 from 8 s after the session refresh |
-| Agent telemetry | Run trace with model and tool-call spans in Tempo; GenAI token, cost, duration and tool-call metrics in Prometheus |
+| Agent telemetry | Generation in Agent Observability (model, provider, prompts, tool calls, cost, linked trace); run trace with model and tool-call spans in Tempo; GenAI metrics in Prometheus |
 | Repeatability | `reset` → run → recovery repeated twice; `restore` returns to healthy |
 
 ## Limitations
@@ -154,6 +154,7 @@ Run on EKS, 2026-12-06:
 - Demo traffic keeps running during runs. Purchases in flight during a session refresh can fail.
 - The environment lock is local to one machine.
 - Agent Observability records **one generation per run**, not one per model turn.
+- `agento11y-claude-agent-sdk` 0.23 drops cached input tokens: a run with about 200k cached input tokens shows `input_tokens: 20`. Cost is correct (`agento11y.claude_agent.total_cost_usd` in generation metadata); `AgentResult.usage` has the full counts.
 - Kubernetes only. The Docker setup in SHOP.md runs the shop but `reset`/`restore` target Kubernetes.
 
 Based on the [AWS retail store sample](https://github.com/aws-containers/retail-store-sample-app) via Grot Emporium. [License](LICENSE)
