@@ -108,6 +108,7 @@ def main() -> None:
     parser.add_argument('--models', nargs='*', default=list(MODELS))
     parser.add_argument('--evaluator', action='append', default=[], help='stored evaluator to trigger per trial, as ID@VERSION')
     parser.add_argument('--seed', type=int, default=7)
+    parser.add_argument('--skip-done', type=Path, help='results file whose completed trials are skipped')
     args = parser.parse_args()
 
     target = Target()
@@ -117,6 +118,13 @@ def main() -> None:
     arms = [(v, m) for v in args.variants for m in args.models]
     plan = [(case, attempt, arm) for attempt in range(1, args.repeats + 1) for case in cases for arm in arms]
     random.Random(args.seed).shuffle(plan)
+    if args.skip_done:
+        done = set()
+        for line in args.skip_done.read_text().splitlines():
+            r = json.loads(line)
+            if r.get('run_id') and (r.get('recovery') or {}).get('recovered') is not None:
+                done.add((r['case'], r['attempt'], r['variant'], r['model']))
+        plan = [p for p in plan if (p[0].test_case_id, p[1], *p[2]) not in done]
 
     settings = resolve_settings(target, AGENTO11Y_KEYS, AGENTO11Y_REQUIRED, AGENTO11Y_SECRET)
     connection = dict(endpoint=settings['AGENTO11Y_ENDPOINT'], tenant_id=settings.get('AGENTO11Y_AUTH_TENANT_ID', ''),
@@ -132,7 +140,7 @@ def main() -> None:
                 f'{args.label}: {variant} prompt, {model}', suite=SUITE, **connection,
                 candidate=Candidate(agent_name=AGENT_NAME, prompt_version=variant, model_provider='anthropic',
                                     model_name=model, git_sha=sha),
-                planned_trial_count=len(cases) * args.repeats, tags=['wcaf', args.label, variant, model],
+                planned_trial_count=sum(1 for p in plan if p[2] == (variant, model)), tags=['wcaf', args.label, variant, model],
                 metadata={'settle_s': SETTLE_S, 'seed': args.seed}))
         for exp in experiments.values():
             print('experiment', exp.experiment_id, exp.name, flush=True)
