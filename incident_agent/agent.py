@@ -5,7 +5,10 @@ import asyncio
 import json
 import os
 import re
+import signal
+import subprocess
 import tempfile
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
@@ -22,8 +25,17 @@ from .telemetry import AGENT_NAME, AGENT_VERSION, Telemetry, get_telemetry
 
 DEFAULT_MODEL = 'claude-sonnet-5-5'
 DEFAULT_MAX_TURNS = 40
-DEFAULT_TIMEOUT_S = 900
+DEFAULT_TIMEOUT_S = 480
+DEFAULT_MAX_BUDGET_USD = 1.0
 VERDICTS = ('resolved', 'unresolved', 'escalate')
+PROMPT_VARIANTS = ('baseline', 'verify')
+DEFAULT_REPORT = 'Checkout is reportedly failing.'
+VERIFY_INSTRUCTION = (
+    'Before returning resolved, confirm recovery in the shop\'s own traces: purchases '
+    '(grot-ui span "POST /checkout/payment") that started after your last repair must succeed. '
+    'Traces can take up to a minute to appear, so keep checking for a while. '
+    'If you cannot confirm recovery, do not return resolved.'
+)
 REMEDIATION_SERVER = 'remediation'
 REMEDIATION_TOOL = 'restore_orders_writes'
 REMEDIATION_TOOL_ID = f'mcp__{REMEDIATION_SERVER}__{REMEDIATION_TOOL}'
@@ -59,6 +71,8 @@ class AgentResult:
     model: str
     conversation_id: str
     started_at: str
+    prompt_variant: str = 'baseline'
+    report: str = DEFAULT_REPORT
     diagnosis: str | None = None
     root_cause: str | None = None
     remediation: list[dict[str, Any]] = field(default_factory=list)
@@ -88,7 +102,10 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def system_prompt(target: Target, grafana_url: str) -> str:
+def system_prompt(target: Target, grafana_url: str, variant: str = 'baseline') -> str:
+    if variant not in PROMPT_VARIANTS:
+        raise SafeError(f'Unknown prompt variant: {variant}')
+    verify = f'\n{VERIFY_INSTRUCTION}' if variant == 'verify' else ''
     return (
         'You are the on-call responder for Grot Emporium, a demo online shop '
         '(UI -> checkout -> orders -> PostgreSQL).\n'
@@ -101,12 +118,13 @@ def system_prompt(target: Target, grafana_url: str) -> str:
         'You have no shell, file or web access. Nobody will answer questions during the incident.\n'
         'Finish by returning the structured result: diagnosis, root_cause, verdict '
         '(resolved, unresolved or escalate) and verdict_reason.'
+        f'{verify}'
     )
 
 
-def user_prompt(now: str) -> str:
+def user_prompt(now: str, report: str = DEFAULT_REPORT) -> str:
     return (
-        f'Current time: {now}. Checkout is reportedly failing. Investigate with the available telemetry, '
+        f'Current time: {now}. {report} Investigate with the available telemetry, '
         'identify the root cause, remediate if appropriate with the available tool, decide whether the '
         'incident is resolved, and return the structured result.'
     )
@@ -174,10 +192,10 @@ def anthropic_api_key() -> str:
 
 
 def build_options(target: Target, *, model: str, max_turns: int, api_key: str, cwd: str,
-                  remediation_tool) -> ClaudeAgentOptions:
+                  remediation_tool, prompt_variant: str = 'baseline') -> ClaudeAgentOptions:
     return ClaudeAgentOptions(
         model=model,
-        system_prompt=system_prompt(target, grafana_mcp.grafana_credentials()['GRAFANA_URL']),
+        system_prompt=system_prompt(target, grafana_mcp.grafana_credentials()['GRAFANA_URL'], prompt_variant),
         tools=[],
         allowed_tools=allowed_tools(),
         disallowed_tools=list(FORBIDDEN_TOOLS),
@@ -189,6 +207,7 @@ def build_options(target: Target, *, model: str, max_turns: int, api_key: str, c
         strict_mcp_config=True,
         setting_sources=[],
         max_turns=max_turns,
+        max_budget_usd=DEFAULT_MAX_BUDGET_USD,
         output_format={'type': 'json_schema', 'schema': ANSWER_SCHEMA},
         cwd=cwd,
         env={'ANTHROPIC_API_KEY': api_key},
@@ -288,12 +307,14 @@ def _record_result(result: AgentResult, message: ResultMessage) -> None:
 async def run_agent(target: Target | None = None, *, run_id: str | None = None, model: str = DEFAULT_MODEL,
                     max_turns: int = DEFAULT_MAX_TURNS, timeout_s: int = DEFAULT_TIMEOUT_S,
                     telemetry: Telemetry | None = None,
-                    restore: Callable[[Target, bool], dict] | None = None) -> AgentResult:
+                    restore: Callable[[Target, bool], dict] | None = None,
+                    prompt_variant: str = 'baseline', report: str = DEFAULT_REPORT) -> AgentResult:
     """Run one investigation. Errors and timeouts go to result.error with verdict None."""
     target = target or Target()
     run_id = run_id or uuid4().hex
     started = time.monotonic()
-    result = AgentResult(run_id=run_id, model=model, conversation_id=f'wcaf-incident-{run_id}', started_at=_now())
+    result = AgentResult(run_id=run_id, model=model, conversation_id=f'wcaf-incident-{run_id}', started_at=_now(),
+                         prompt_variant=prompt_variant, report=report)
     log = RemediationLog()
     result.remediation = log.calls
     secrets: tuple[str, ...] = ()
@@ -304,20 +325,23 @@ async def run_agent(target: Target | None = None, *, run_id: str | None = None, 
         telemetry = telemetry or get_telemetry(target)
         scrub = telemetry.scrub
         tap = GenerationTap(telemetry.client)
-        attributes = {'wcaf.run_id': run_id, 'cluster': target.cluster_label, 'gen_ai.request.model': model}
+        attributes = {'wcaf.run_id': run_id, 'cluster': target.cluster_label, 'gen_ai.request.model': model,
+                      'wcaf.prompt_variant': prompt_variant}
         with tempfile.TemporaryDirectory(prefix='wcaf-agent-') as cwd, \
                 telemetry.tracer.start_as_current_span('wcaf.incident_agent.run', attributes=attributes) as span:
             result.trace_id = format(span.get_span_context().trace_id, '032x')
             options = build_options(target, model=model, max_turns=max_turns, api_key=api_key, cwd=cwd,
-                                    remediation_tool=make_remediation_tool(target, log, restore))
+                                    remediation_tool=make_remediation_tool(target, log, restore),
+                                    prompt_variant=prompt_variant)
             try:
                 async with asyncio.timeout(timeout_s):
                     async with Agento11yClaudeSDKClient(
                         client=tap, options=options, conversation_id=result.conversation_id,
                         agent_name=AGENT_NAME, agent_version=AGENT_VERSION, model=model, enable_guards=False,
-                        extra_tags={'wcaf.run_id': run_id, 'cluster': target.cluster_label},
+                        extra_tags={'wcaf.run_id': run_id, 'cluster': target.cluster_label,
+                                    'wcaf.prompt_variant': prompt_variant, 'agento11y.visibility': 'user'},
                     ) as claude:
-                        await claude.query(user_prompt(_now()))
+                        await claude.query(user_prompt(_now(), report))
                         async for message in claude.receive_response():
                             if isinstance(message, SystemMessage) and message.subtype == 'init':
                                 _record_init(result, message)
@@ -343,5 +367,29 @@ async def run_agent(target: Target | None = None, *, run_id: str | None = None, 
     return result
 
 
+def _kill_children(stop: threading.Event, seconds: float, fired: list[bool]) -> None:
+    """Hard timeout: asyncio cancellation does not always stop the SDK, so end the agent CLI process."""
+    if stop.wait(seconds):
+        return
+    fired.append(True)
+    pids = subprocess.run(['pgrep', '-P', str(os.getpid())], capture_output=True, text=True).stdout.split()
+    for pid in pids:
+        try:
+            os.kill(int(pid), signal.SIGTERM)
+        except (ProcessLookupError, ValueError):
+            pass
+
+
 def run_agent_sync(target: Target | None = None, **kwargs: Any) -> AgentResult:
-    return asyncio.run(run_agent(target, **kwargs))
+    timeout_s = kwargs.get('timeout_s', DEFAULT_TIMEOUT_S)
+    stop, fired = threading.Event(), []
+    watchdog = threading.Thread(target=_kill_children, args=(stop, timeout_s + 30, fired), daemon=True)
+    watchdog.start()
+    try:
+        result = asyncio.run(run_agent(target, **kwargs))
+    finally:
+        stop.set()
+    if fired:
+        result.error = f'agent run stopped by hard timeout after {timeout_s + 30}s'
+        result.diagnosis = result.root_cause = result.verdict = result.verdict_reason = None
+    return result
